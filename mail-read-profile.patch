@@ -1,0 +1,511 @@
+diff --git a/src/outlook_mcp/auth.py b/src/outlook_mcp/auth.py
+index d502421..a141d58 100644
+--- a/src/outlook_mcp/auth.py
++++ b/src/outlook_mcp/auth.py
+@@ -255,6 +255,11 @@ class AuthManager:
+         this app must never hold write access, and the config has already
+         refused that key without ``read_only``.
+         """
++        if self.config.mail_read_profile:
++            from outlook_mcp.mail_read_profile import READ_SCOPES, validate_read_config
++
++            validate_read_config(self.config)
++            return list(READ_SCOPES)
+         if self.config.read_only_consent:
+             return list(SCOPES_READONLY)
+         if self.config.mailbox_settings_write:
+@@ -289,8 +294,13 @@ class AuthManager:
+         """
+         global _warned_unencrypted_fallback
+         opted_in = self.config.allow_unencrypted_token_cache
++        name = CACHE_NAME
++        if self.config.mail_read_profile:
++            from outlook_mcp.mail_read_profile import cache_name
++
++            name = cache_name(self.config)
+         cache_options = TokenCachePersistenceOptions(
+-            name=CACHE_NAME,
++            name=name,
+             allow_unencrypted_storage=opted_in,
+         )
+         if _unencrypted_fallback_will_be_used() and not opted_in:
+@@ -394,6 +404,11 @@ class AuthManager:
+         if not self._account_matches(record):
+             self.credential = None
+             raise AccountMismatchError()
++        if self.config.mail_read_profile:
++            saved_client_id = getattr(record, "client_id", None)
++            if not isinstance(saved_client_id, str) or saved_client_id.casefold() != self.config.client_id.casefold():
++                self.credential = None
++                raise ClientIdMismatchError(self.config.client_id, "<missing or different>")
+         if record:
+             _save_auth_record(record)
+ 
+@@ -426,10 +441,10 @@ class AuthManager:
+         # consented for — goes on being used under the new id's name.
+         saved_client_id = getattr(record, "client_id", None)
+         if (
+-            isinstance(saved_client_id, str)
+-            and saved_client_id.lower() != self.config.client_id.lower()
++            (self.config.mail_read_profile and not isinstance(saved_client_id, str))
++            or (isinstance(saved_client_id, str) and saved_client_id.lower() != self.config.client_id.lower())
+         ):
+-            self.startup_error = ClientIdMismatchError(self.config.client_id, saved_client_id)
++            self.startup_error = ClientIdMismatchError(self.config.client_id, saved_client_id if isinstance(saved_client_id, str) else "<missing>")
+             logger.warning("%s", self.startup_error)
+             return False
+ 
+diff --git a/src/outlook_mcp/config.py b/src/outlook_mcp/config.py
+index 7436333..d1a29a7 100644
+--- a/src/outlook_mcp/config.py
++++ b/src/outlook_mcp/config.py
+@@ -266,6 +266,8 @@ class Config(BaseModel):
+             "sign-in for another username; case-insensitive, without alias resolution."
+         ),
+     )
++    mail_read_profile: bool = Field(default=False)
++    mail_read_account_id: str | None = Field(default=None)
+     read_only: bool = Field(default=False)
+     read_only_consent: bool = Field(
+         default=False,
+@@ -384,6 +386,14 @@ class Config(BaseModel):
+                 )
+         return data
+ 
++    @model_validator(mode="after")
++    def _validate_mail_read_profile(self) -> "Config":
++        if self.mail_read_profile:
++            from outlook_mcp.mail_read_profile import validate_read_config
++
++            validate_read_config(self)
++        return self
++
+     @model_validator(mode="after")
+     def _read_only_consent_needs_read_only(self) -> "Config":
+         """Refuse a read-only sign-in on a server that expects to write.
+diff --git a/src/outlook_mcp/mail_read_profile.py b/src/outlook_mcp/mail_read_profile.py
+new file mode 100644
+index 0000000..d18aa04
+--- /dev/null
++++ b/src/outlook_mcp/mail_read_profile.py
+@@ -0,0 +1,110 @@
++"""Opt-in mail-only read staging profile.
++
++The separate app registration and its actual consent must be qualified by the
++operator. Tool restrictions and requested scopes do not prove token exclusivity.
++"""
++from __future__ import annotations
++
++import argparse
++import os
++from pathlib import Path
++from uuid import UUID
++
++READ_SCOPES = ("Mail.Read", "User.Read")
++READ_TOOLS = frozenset({
++    "outlook_auth_status", "outlook_whoami", "outlook_list_inbox",
++    "outlook_read_message", "outlook_read_messages", "outlook_search_mail",
++    "outlook_list_thread", "outlook_list_folders", "outlook_list_drafts",
++    "outlook_list_attachments", "outlook_list_inbox_delta",
++})
++
++
++def validate_read_config(config) -> None:
++    if not config.mail_read_profile:
++        raise ValueError("An explicit mail_read_profile is required.")
++    try:
++        app_id = UUID(config.client_id or "")
++    except (ValueError, TypeError):
++        raise ValueError("Mail-read profile requires a dedicated app UUID.") from None
++    if not app_id.int:
++        raise ValueError("Mail-read profile requires a nonzero app UUID.")
++    if config.tenant_id != "consumers":
++        raise ValueError("Mail-read profile requires the consumers tenant.")
++    if not config.expected_username or not config.mail_read_account_id:
++        raise ValueError("Mail-read profile requires username and Graph account ID pins.")
++    if not config.mail_read_account_id.strip() or any(
++        ord(c) < 32 or ord(c) == 127 for c in config.mail_read_account_id
++    ):
++        raise ValueError("Invalid Graph account ID pin.")
++    if (
++        not config.read_only
++        or not config.read_only_consent
++        or config.mailbox_settings_write
++        or config.allow_unencrypted_token_cache
++        or config.allow_categories
++    ):
++        raise ValueError("Mail-read profile requires read-only consent and encrypted storage.")
++
++
++def binding(config) -> tuple[str, str, str]:
++    validate_read_config(config)
++    return (
++        str(UUID(config.client_id)),
++        config.expected_username.casefold(),
++        config.mail_read_account_id,
++    )
++
++
++def cache_name(config) -> str:
++    return "outlook-mcp-mail-read-" + binding(config)[0]
++
++
++def verify_identity(config, identity: dict) -> None:
++    _, username, account_id = binding(config)
++    if (
++        identity.get("id") != account_id
++        or str(identity.get("email", "")).casefold() != username
++    ):
++        raise ValueError("Graph mailbox identity did not match the read profile.")
++
++
++def main() -> None:
++    parser = argparse.ArgumentParser(description="Explicit, mail-only Outlook read profile.")
++    parser.add_argument("command", choices=["serve", "auth"])
++    parser.add_argument("--config-dir", required=True, type=Path)
++    args = parser.parse_args()
++    directory = args.config_dir
++    if not directory.is_absolute() or not directory.is_dir():
++        parser.error("Use an existing absolute profile configuration directory.")
++    directory = directory.resolve(strict=True)
++    if not (directory / "config.json").is_file():
++        parser.error("A dedicated profile config.json is required.")
++    for key in os.environ:
++        if key.upper().startswith("OUTLOOK_MCP_") and key.upper() != "OUTLOOK_MCP_CONFIG_DIR":
++            parser.error("Profile launch refuses Outlook environment overrides.")
++    previous = os.environ.get("OUTLOOK_MCP_CONFIG_DIR")
++    if previous and Path(previous).resolve() != directory:
++        parser.error("Conflicting configuration directory.")
++    os.environ["OUTLOOK_MCP_CONFIG_DIR"] = str(directory)
++
++    # These imports must follow configuration-directory selection.
++    from outlook_mcp.config import load_config
++
++    config = load_config()
++    app_id, _, _ = binding(config)
++    if directory.name != "mail-read-" + app_id:
++        parser.error("Use a separate mail-read-<app UUID> directory.")
++    if args.command == "auth":
++        from outlook_mcp.auth import AuthManager
++
++        AuthManager(config).login_interactive()
++        return
++    from outlook_mcp import server
++
++    if server.READ_PROFILE_BINDING != binding(config) or server.LOADED_TOOLS != READ_TOOLS:
++        raise RuntimeError("Read profile tool or identity binding mismatch.")
++    server.main()
++
++
++if __name__ == "__main__":
++    main()
+diff --git a/src/outlook_mcp/server.py b/src/outlook_mcp/server.py
+index 8f4b3a4..71c2aef 100644
+--- a/src/outlook_mcp/server.py
++++ b/src/outlook_mcp/server.py
+@@ -18,7 +18,7 @@ from mcp.server.mcpserver import Context, MCPServer
+ from mcp.types import ContentBlock
+ from pydantic import BaseModel, ValidationError
+ 
+-from outlook_mcp import __version__, auth, guidance, http_transport, toolsets
++from outlook_mcp import __version__, auth, guidance, http_transport, toolsets, mail_read_profile
+ from outlook_mcp.auth import AuthManager, error_for_failed_refresh
+ from outlook_mcp.config import (
+     DEFAULT_CONFIG_DIR,
+@@ -103,6 +103,9 @@ async def lifespan(server):
+         # Fail-safe substitute: writes stay refused until the real config
+         # loads again, and the startup error below says why on every call.
+         config = Config(read_only=True)
++    if READ_PROFILE_BINDING is not None or config.mail_read_profile:
++        if config_load_error is not None or mail_read_profile.binding(config) != READ_PROFILE_BINDING:
++            raise RuntimeError("Mail-read profile changed after startup; restart required.")
+     auth = AuthManager(config)
+     if config_load_error is not None:
+         auth.startup_error = ConfigLoadError(config_load_error, DEFAULT_CONFIG_DIR)
+@@ -120,7 +123,17 @@ async def lifespan(server):
+         # remedy instead.
+         logger.warning("%s %s", exc.message, exc.action)
+         auth.startup_error = exc
+-    yield {"config": config, "auth": auth}
++    state = {"config": config, "auth": auth}
++    if READ_PROFILE_BINDING is not None and auth.is_authenticated():
++        try:
++            client = GraphClient(auth.get_credential())
++            identity = await user.whoami(client.sdk_client)
++            mail_read_profile.verify_identity(config, identity)
++            state["graph_client"] = client
++        except Exception:
++            auth.credential = None
++            logger.warning("Mail-read profile identity verification failed; no mailbox access.")
++    yield state
+ 
+ 
+ # ── Which tools load ────────────────────────────────────
+@@ -171,7 +184,17 @@ SELECTION, SELECTION_SOURCE = toolsets.resolve_selection(
+ LOADED_GROUPS = toolsets.resolve_groups(SELECTION, _mailbox_settings_write_is_on())
+ # What `toolsets.configure` keeps at the bottom of this module, known before any
+ # tool registers (`test_toolset_selection.py` holds the two equal).
+-LOADED_TOOLS = toolsets.loaded_tools(LOADED_GROUPS)
++def _read_profile_binding():
++    try:
++        config = load_config(quiet=True)
++    except (ValidationError, OSError, ValueError):
++        return None
++    return mail_read_profile.binding(config) if config.mail_read_profile else None
++
++
++READ_PROFILE_BINDING = _read_profile_binding()
++LOADED_TOOLS = (mail_read_profile.READ_TOOLS if READ_PROFILE_BINDING is not None
++                else toolsets.loaded_tools(LOADED_GROUPS))
+ # A process that loads an intent tool asks Graph for immutable ids on every request,
+ # so one process hands out one id family (decision D2, `intents/ids.py`). Any other
+ # process sends exactly what it did before.
+@@ -2431,7 +2454,7 @@ async def outlook_brief(
+ # Applied once, after every @mcp.tool above has registered. Sets read-only /
+ # destructive annotations on all tools, then keeps the groups chosen near the
+ # top of this module (`LOADED_GROUPS`, under "Which tools load").
+-toolsets.configure(mcp, LOADED_GROUPS)
++toolsets.configure(mcp, LOADED_GROUPS, exact_tools=(LOADED_TOOLS if READ_PROFILE_BINDING is not None else None))
+ _report_the_selection(SELECTION, SELECTION_SOURCE, LOADED_TOOLS)
+ 
+ 
+@@ -2442,7 +2465,10 @@ def main():
+     # lifespan instead tears through the transport's task group and lands
+     # as an exception-group traceback that tells the operator nothing.
+     try:
+-        load_config()
++        config = load_config()
++        if READ_PROFILE_BINDING is not None or config.mail_read_profile:
++            if mail_read_profile.binding(config) != READ_PROFILE_BINDING:
++                raise ValueError("Mail-read profile changed after import.")
+     except (ValidationError, OSError, ValueError) as exc:
+         for line in config_repair_lines(exc):
+             print(line, file=sys.stderr)
+@@ -2454,6 +2480,9 @@ def main():
+     except ValueError as exc:
+         print(str(exc), file=sys.stderr)
+         sys.exit(1)
++    if READ_PROFILE_BINDING is not None and http is not None:
++        print("Mail-read profile supports stdio only.", file=sys.stderr)
++        sys.exit(1)
+     if http is None:
+         mcp.run(transport="stdio")
+     else:
+diff --git a/src/outlook_mcp/toolsets.py b/src/outlook_mcp/toolsets.py
+index 8268c6d..60b9e4a 100644
+--- a/src/outlook_mcp/toolsets.py
++++ b/src/outlook_mcp/toolsets.py
+@@ -589,7 +589,7 @@ def lean_input_schema(schema: dict) -> dict:
+     return lean
+ 
+ 
+-def configure(mcp: Any, enabled: set[str] | None) -> None:
++def configure(mcp: Any, enabled: set[str] | None, *, exact_tools: frozenset[str] | None = None) -> None:
+     """Apply annotations and lean schemas to every registered tool, and gate by toolsets.
+ 
+     Mutates the MCPServer tool manager in place: sets each tool's ``annotations``,
+@@ -605,7 +605,9 @@ def configure(mcp: Any, enabled: set[str] | None) -> None:
+         tool.annotations = annotation_for(name)
+         tool.parameters = lean_input_schema(tool.parameters)
+ 
+-    keep = select_kept_tools(names, enabled)
++    keep = select_kept_tools(names, enabled) if exact_tools is None else exact_tools
++    if exact_tools is not None and not exact_tools <= set(names):
++        raise RuntimeError("Required profile tools missing from upstream registry.")
+     for name in names:
+         if name not in keep:
+             manager.remove_tool(name)
+diff --git a/tests/test_mail_read_profile.py b/tests/test_mail_read_profile.py
+new file mode 100644
+index 0000000..0e053a3
+--- /dev/null
++++ b/tests/test_mail_read_profile.py
+@@ -0,0 +1,188 @@
++"""Credential-free qualification of the opt-in mail-only read profile."""
++import asyncio
++import json
++import os
++import subprocess
++import sys
++from types import SimpleNamespace
++from unittest.mock import Mock, patch
++
++import pytest
++from mcp import ClientSession, StdioServerParameters
++from mcp.client.stdio import stdio_client
++from pydantic import ValidationError
++
++from outlook_mcp import auth, mail_read_profile as profile
++from outlook_mcp.config import Config
++
++APP = "11111111-2222-4333-8444-555555555555"
++OTHER_APP = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee"
++USER = "fixture@example.com"
++ACCOUNT = "synthetic-graph-id"
++SETTINGS = {
++    "client_id": APP, "tenant_id": "consumers", "expected_username": USER,
++    "mail_read_profile": True, "mail_read_account_id": ACCOUNT,
++    "read_only": True, "read_only_consent": True,
++}
++
++
++def cfg(**updates):
++    return Config.model_validate({**SETTINGS, **updates})
++
++
++@pytest.mark.parametrize("changes", [
++    {"client_id": None}, {"client_id": "not-a-uuid"},
++    {"client_id": "00000000-0000-0000-0000-000000000000"},
++    {"tenant_id": "common"}, {"expected_username": None},
++    {"mail_read_account_id": None}, {"mail_read_account_id": " "},
++    {"read_only": False}, {"read_only_consent": False},
++    {"mailbox_settings_write": True}, {"allow_unencrypted_token_cache": True},
++    {"allow_categories": ["mail_send"]},
++])
++def test_invalid_profile_refused(changes):
++    with pytest.raises(ValidationError):
++        cfg(**changes)
++
++
++def test_scope_and_identity_contract():
++    c = cfg()
++    assert auth.AuthManager(c).get_scopes() == ["Mail.Read", "User.Read"]
++    assert profile.cache_name(c) != auth.CACHE_NAME
++    assert profile.cache_name(c) != profile.cache_name(cfg(client_id=OTHER_APP))
++    profile.verify_identity(c, {"id": ACCOUNT, "email": USER.upper()})
++    for identity in [
++        {"id": "wrong", "email": USER},
++        {"id": ACCOUNT, "email": "wrong@example.com"},
++        {"email": USER},
++    ]:
++        with pytest.raises(ValueError):
++            profile.verify_identity(c, identity)
++
++
++def test_encrypted_cache_and_silent_credential_configuration():
++    with patch.object(auth, "DeviceCodeCredential") as constructor, patch.object(
++        auth, "_unencrypted_fallback_will_be_used", return_value=False
++    ):
++        auth.AuthManager(cfg())._make_credential(silent=True)
++        args = constructor.call_args.kwargs
++        assert args["tenant_id"] == "consumers"
++        assert args["client_id"] == APP
++        assert args["disable_automatic_authentication"] is True
++        assert args["cache_persistence_options"].name == profile.cache_name(cfg())
++        assert not args["cache_persistence_options"].allow_unencrypted_storage
++
++
++@pytest.mark.parametrize("record", [
++    None,
++    SimpleNamespace(username=USER, client_id=OTHER_APP),
++    SimpleNamespace(username=USER),
++    SimpleNamespace(username="other@example.com", client_id=APP),
++])
++def test_wrong_or_missing_cached_record_never_attempts_auth(record, monkeypatch):
++    manager = auth.AuthManager(cfg())
++    monkeypatch.setattr(auth, "_load_auth_record", lambda: record)
++    make = Mock(side_effect=AssertionError("credential construction must not be reached"))
++    monkeypatch.setattr(manager, "_make_credential", make)
++    assert not manager.try_cached_token()
++    make.assert_not_called()
++
++
++def profile_dir(tmp_path, settings=SETTINGS):
++    d = tmp_path / ("mail-read-" + APP)
++    d.mkdir()
++    (d / "config.json").write_text(json.dumps(settings), encoding="utf-8")
++    return d
++
++
++def clean_env():
++    return {k: v for k, v in os.environ.items() if not k.upper().startswith("OUTLOOK_MCP_")}
++
++
++async def test_real_stdio_exposes_only_exact_read_tools(tmp_path):
++    d = profile_dir(tmp_path)
++    params = StdioServerParameters(
++        command=sys.executable,
++        args=["-m", "outlook_mcp.mail_read_profile", "serve", "--config-dir", str(d)],
++        env=clean_env(),
++    )
++    async with stdio_client(params) as (r, w), ClientSession(r, w) as s:
++        await asyncio.wait_for(s.initialize(), 45)
++        listed = await asyncio.wait_for(s.list_tools(), 30)
++        assert {t.name for t in listed.tools} == profile.READ_TOOLS
++        assert all(t.annotations.read_only_hint for t in listed.tools)
++        for name in ["outlook_send_draft", "outlook_download_attachment",
++                     "outlook_create_draft", "outlook_list_events", "not_a_real_tool"]:
++            result = await asyncio.wait_for(s.call_tool(name, {}), 30)
++            assert result.is_error
++        status = await asyncio.wait_for(s.call_tool("outlook_auth_status", {}), 30)
++        assert not status.is_error
++        assert json.loads(status.content[0].text)["authenticated"] is False
++
++
++@pytest.mark.parametrize("changes,extra_env", [
++    ({"mail_read_profile": False}, {}),
++    ({}, {"OUTLOOK_MCP_TRANSPORT": "http"}),
++    ({}, {"OUTLOOK_MCP_TOOLSETS": "calendar"}),
++])
++def test_launcher_refuses_unrestricted_startup(tmp_path, changes, extra_env):
++    d = profile_dir(tmp_path, {**SETTINGS, **changes})
++    p = subprocess.run(
++        [sys.executable, "-m", "outlook_mcp.mail_read_profile", "serve", "--config-dir", str(d)],
++        env={**clean_env(), **extra_env},
++        capture_output=True, timeout=30,
++    )
++    assert p.returncode != 0
++    assert not p.stdout
++
++
++def test_first_consent_requests_exact_scopes(monkeypatch):
++    manager = auth.AuthManager(cfg())
++    credential = Mock()
++    credential._auth_record = SimpleNamespace(username=USER, client_id=APP)
++    save = Mock()
++    monkeypatch.setattr(manager, "_make_credential", lambda **_: credential)
++    monkeypatch.setattr(auth, "_save_auth_record", save)
++    manager.login_interactive()
++    credential.get_token.assert_called_once_with("Mail.Read", "User.Read")
++    save.assert_called_once_with(credential._auth_record)
++
++
++@pytest.mark.parametrize("identity,accepted", [
++    ({"id": ACCOUNT, "email": USER}, True),
++    ({"id": "different", "email": USER}, False),
++    ({"id": ACCOUNT, "email": "other@example.com"}, False),
++])
++async def test_lifespan_checks_live_identity_before_mail_access(monkeypatch, identity, accepted):
++    from outlook_mcp import server
++
++    c = cfg()
++    sentinel = object()
++
++    def cached(self):
++        self.credential = sentinel
++        return True
++
++    async def whoami(_):
++        return identity
++
++    monkeypatch.setattr(server, "READ_PROFILE_BINDING", profile.binding(c))
++    monkeypatch.setattr(server, "load_config", lambda **_: c)
++    monkeypatch.setattr(auth.AuthManager, "try_cached_token", cached)
++    monkeypatch.setattr(server, "GraphClient", lambda cred: SimpleNamespace(
++        credential=cred, sdk_client=object()
++    ))
++    monkeypatch.setattr(server.user, "whoami", whoami)
++    async with server.lifespan(None) as state:
++        assert state["auth"].is_authenticated() is accepted
++        assert ("graph_client" in state) is accepted
++
++
++async def test_config_changed_after_import_refused(monkeypatch):
++    from outlook_mcp import server
++
++    c = cfg()
++    monkeypatch.setattr(server, "READ_PROFILE_BINDING", profile.binding(c))
++    monkeypatch.setattr(server, "load_config", lambda **_: cfg(client_id=OTHER_APP))
++    with pytest.raises(RuntimeError, match="changed after startup"):
++        async with server.lifespan(None):
++            pytest.fail("Changed profile was activated")

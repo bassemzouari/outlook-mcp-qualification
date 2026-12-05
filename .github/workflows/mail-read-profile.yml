@@ -1,0 +1,81 @@
+name: Mail-read profile qualification
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  qualification:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-2025, ubuntu-24.04]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: upstream
+    steps:
+      - name: Checkout qualification patch
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          path: qualification-harness
+          persist-credentials: false
+      - name: Checkout pinned public upstream source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: mpalermiti/outlook-mcp
+          ref: 29d5d5da0d21c60f6f9867c1173ae76037b722e2
+          path: upstream
+          persist-credentials: false
+      - name: Verify source and apply reviewed patch
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "29d5d5da0d21c60f6f9867c1173ae76037b722e2"
+          test -z "$(git status --porcelain)"
+          echo "QUALIFICATION_SOURCE=$(git rev-parse HEAD)"
+          git apply --check ../qualification-harness/mail-read-profile.patch
+          git apply ../qualification-harness/mail-read-profile.patch
+          git diff --check
+      - name: Set up locked toolchain
+        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d
+        with:
+          version: "0.13.5"
+          python-version: "3.12"
+          enable-cache: false
+      - name: Install locked upstream dependencies
+        run: uv sync --locked --all-extras
+      - name: Run new credential-free profile tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          export OUTLOOK_MCP_CONFIG_DIR="$(mktemp -d)"
+          uv run --locked --no-sync pytest -q -ra \
+            -m 'not integration and not live and not live_write and not live_send' \
+            tests/test_mail_read_profile.py
+          echo MAIL_READ_PROFILE_TESTS_PASS
+      - name: Run affected upstream regression tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          export OUTLOOK_MCP_CONFIG_DIR="$(mktemp -d)"
+          uv run --locked --no-sync pytest -q -ra \
+            -m 'not integration and not live and not live_write and not live_send' \
+            tests/test_auth.py \
+            tests/test_silent_auth_stays_silent.py \
+            tests/test_config.py \
+            tests/test_config_environment.py \
+            tests/test_permissions.py \
+            tests/test_toolsets.py \
+            tests/test_delta_url_validation.py \
+            tests/test_attachment_paths.py \
+            tests/test_mail_attachments.py \
+            tests/test_readable_attachments.py \
+            tests/test_throttle.py \
+            tests/test_mail_drafts.py \
+            tests/test_mail_write.py \
+            tests/test_graph.py
+          echo MAIL_READ_REGRESSIONS_PASS
