@@ -37,8 +37,8 @@ jobs:
           test "$(git rev-parse HEAD)" = "29d5d5da0d21c60f6f9867c1173ae76037b722e2"
           test -z "$(git status --porcelain)"
           echo "QUALIFICATION_SOURCE=$(git rev-parse HEAD)"
-          git apply --check ../qualification-harness/mail-read-profile.patch
-          git apply ../qualification-harness/mail-read-profile.patch
+          git apply --check --whitespace=error ../qualification-harness/mail-read-profile.patch
+          git apply --whitespace=error ../qualification-harness/mail-read-profile.patch
           git diff --check
       - name: Set up locked toolchain
         uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d
